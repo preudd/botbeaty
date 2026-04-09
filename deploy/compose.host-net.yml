@@ -1,0 +1,9 @@
+services:
+  app:
+    network_mode: host
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports: !override []

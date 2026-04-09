@@ -1,0 +1,72 @@
+================================================================================
+CURSOR / AI — контекст проекта «Beauty booking» (Telegram SaaS)
+Корень проекта: папка с requirements.txt, app/, data/, .env
+================================================================================
+
+ЦЕЛЬ ПРОДУКТА
+  Multi-tenant бот записи: один бот, мастера открываются по t.me/<bot>?start=<slug>.
+  Клиент: услуга → дата → время → контакты → подтверждение.
+  Мастер: /master, меню («Мои записи», «Подписка», профиль, расписание), запись клиентов,
+  опционально чат-прокси к клиенту. Подписка + ЮKassa для продления доступа.
+
+СТЕК (requirements.txt)
+  • aiogram 3.x — бот, FSM
+  • FastAPI + uvicorn — HTTP: webhook Telegram, POST /payments/yookassa, /health
+  • SQLAlchemy 2 async + Alembic
+  • asyncpg (PostgreSQL) / aiosqlite (SQLite)
+  • redis + (LOCAL_DEV: fakeredis) — FSM в prod, lock брони при SQLite, chat proxy
+  • APScheduler — напоминания, подписки, дайджесты
+  • yookassa — оплата
+  • pydantic-settings — .env
+
+КЛЮЧЕВЫЕ ПАПКИ
+  app/api/          — FastAPI, lifespan (бот, polling/webhook, scheduler)
+  app/bot/          — handlers, keyboards, middlewares, states
+  app/models/       — SQLAlchemy-модели
+  app/repositories/ — доступ к БД
+  app/services/     — BookingService, SlotService, SubscriptionService, YooKassa, уведомления
+  alembic/          — миграции (новые колонки только через миграции, не рассчитывать на create_all)
+
+БРОНИРОВАНИЕ (критично)
+  • SlotService — слоты по расписанию мастера, буфер SLOT_BUFFER_MINUTES, шаг slot_step_minutes
+  • BookingService.create_appointment — длительность услуги, конфликт с буфером
+  • PostgreSQL: pg_advisory_xact_lock + SELECT FOR UPDATE (lock_master_bookings_overlap)
+  • SQLite: Redis lock acquire_booking_lock на master_id (см. booking_lock.py)
+  • Перед созданием: is_start_bookable в client_booking (подтверждение)
+
+ПОДПИСКА И ЮKASSA
+  • Цены и тарифы: app/services/subscription_plans.py (PLANS, get_plan)
+  • Создание платежа: YooKassaService.create_subscription_payment (сумма из плана)
+  • Webhook: app/api/routes/yookassa_webhook.py — НЕ доверять только телу; сверка через
+    Payment.find_one, статус, сумма, metadata master_id / plan_type; идемпотентность payments
+
+ТАЙМЗОНЫ
+  • Хранение: UTC-aware через TZDateTime; «сейчас» — utc_now()
+  • Отображение мастеру/клиенту: master.timezone или DEFAULT_MASTER_TIMEZONE / TZ в настройках
+
+БЕЗОПАСНОСТЬ
+  • Telegram webhook: заголовок X-Telegram-Bot-Api-Secret-Token (WEBHOOK_SECRET)
+  • YooKassa webhook: HTTP Basic (shop id / secret)
+  • Доступ к записям мастера: get_by_id_for_master; напоминания клиента: telegram_id == client
+
+ЛОКАЛЬНЫЙ ПРОД / DOCKER
+  • DEPLOY_LOCAL.md — PostgreSQL + Redis, compose, миграции, /health/ready
+  • LOCAL_DEV=false: при старте обязателен доступный Redis (ping), FSM в RedisStorage
+
+ЛОКАЛЬНАЯ РАЗРАБОТКА (быстрый режим)
+  • .env: LOCAL_DEV=true, DATABASE_URL=sqlite+aiosqlite:///./data/booking.db, USE_POLLING=true
+  • FSM: MemoryStorage; Redis: fakeredis
+  • Запуск: см. README.md, ПОШАГОВО.md, open.bat / uvicorn app.api.main:app --port 8000
+
+ПОСЛЕ ПРАВОК КОДА (handlers, models, services, миграции)
+  См. правило .cursor/rules/run-bot-after-changes.mdc:
+  остановить порт 8000 → pip install -r requirements.txt → alembic upgrade head →
+  uvicorn → GET /health.
+
+ДОПОЛНИТЕЛЬНО
+  • QA-задачи и бэклог: QA_BACKLOG.md, _qa_tasks_parsed.json
+  • Не раздувать дифф: правки точечно под запрос пользователя
+
+================================================================================
+Конец файла — обновляй этот документ при смене архитектуры или критичных правил.
+================================================================================

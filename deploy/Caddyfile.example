@@ -1,0 +1,9 @@
+# Скопируйте на сервер как /etc/caddy/Caddyfile (или подключите include).
+# Замените example.com на ваш домен — Caddy сам получит Let's Encrypt.
+#
+# Установка: sudo apt install -y caddy
+# После правки: sudo systemctl reload caddy
+
+example.com {
+	reverse_proxy 127.0.0.1:8000
+}

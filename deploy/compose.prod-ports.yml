@@ -1,0 +1,11 @@
+# Прод: приложение только на localhost, БД и Redis недоступны с интернета.
+# Запуск:
+#   docker compose -f docker-compose.yml -f deploy/compose.prod-ports.yml up -d --build
+services:
+  app:
+    ports:
+      - "127.0.0.1:8000:8000"
+  db:
+    ports: []
+  redis:
+    ports: []
