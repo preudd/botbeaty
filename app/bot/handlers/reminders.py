@@ -4,7 +4,9 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.constants import Channel
 from app.repositories.appointment_repo import AppointmentRepository
+from app.services.messenger import client_external_id
 from app.services.notification_service import NotificationService
 from app.utils.timeutils import utc_now
 
@@ -31,7 +33,8 @@ async def reminder_response_cb(q: CallbackQuery, session: AsyncSession) -> None:
     if not appt or not appt.client or not appt.master or not appt.service:
         await q.answer("Запись не найдена", show_alert=True)
         return
-    if appt.client.telegram_id != q.from_user.id:
+    ext = client_external_id(appt.client, Channel.TELEGRAM)
+    if ext != q.from_user.id:
         await q.answer("Нет доступа", show_alert=True)
         return
 

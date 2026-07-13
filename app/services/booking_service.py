@@ -5,22 +5,24 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from aiogram import Bot
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.constants import AppointmentStatus
+from app.core.constants import AppointmentStatus, Channel
 from app.models import Appointment, Client, Master, Service
 from app.core.config import settings
 from app.repositories.appointment_repo import AppointmentRepository
 from app.repositories.client_repo import ClientRepository
 from app.services.booking_lock import acquire_booking_lock
+from app.services.messenger import MessengerHub
 from app.services.notification_service import NotificationService
 from app.utils.timeutils import add_minutes
 
 if TYPE_CHECKING:
+    from aiogram import Bot
     from redis.asyncio import Redis
+    from vkbottle import API
 
 log = logging.getLogger(__name__)
 
@@ -28,19 +30,24 @@ log = logging.getLogger(__name__)
 @dataclass
 class BookingService:
     session: AsyncSession
-    bot: Bot
+    bot: Bot | None = None
+    vk_api: API | None = None
     redis: Redis | None = None
+
+    def _notifier(self) -> NotificationService:
+        return NotificationService(self.bot, vk_api=self.vk_api)
 
     async def ensure_client(
         self,
-        telegram_id: int,
+        external_id: int,
         display_name: str | None,
         *,
+        channel: Channel | str = Channel.TELEGRAM,
         phone: str | None = None,
         username: str | None = None,
     ) -> Client:
         repo = ClientRepository(self.session)
-        c = await repo.get_by_telegram_id(telegram_id)
+        c = await repo.get_by_channel_id(channel, external_id)
         if c:
             if display_name and c.name != display_name:
                 c.name = display_name
@@ -48,14 +55,15 @@ class BookingService:
                 c.phone = phone
             if username is not None:
                 c.username = username
+            await repo.ensure_identity(c, channel, external_id)
             return c
         c = Client(
-            telegram_id=telegram_id,
             name=display_name,
             phone=phone,
             username=username,
         )
         await repo.add(c)
+        await repo.ensure_identity(c, channel, external_id)
         return c
 
     async def create_appointment(
@@ -66,6 +74,7 @@ class BookingService:
         service: Service,
         start_utc: dt.datetime,
         client_note: str | None = None,
+        source_channel: Channel | str | None = None,
     ) -> Appointment | None:
         if start_utc.tzinfo is None:
             raise ValueError("start_must_be_tz_aware")
@@ -91,6 +100,10 @@ class BookingService:
                 log.warning("booking_conflict master=%s start=%s", master.id, start_utc)
                 return None
 
+            ch_val = None
+            if source_channel is not None:
+                ch_val = source_channel.value if isinstance(source_channel, Channel) else source_channel
+
             appt = Appointment(
                 master_id=master.id,
                 client_id=client.id,
@@ -99,6 +112,7 @@ class BookingService:
                 end_time=end_utc,
                 status=AppointmentStatus.BOOKED.value,
                 client_note=(client_note or None),
+                source_channel=ch_val,
             )
             await appts.add(appt)
 
@@ -107,18 +121,14 @@ class BookingService:
                 .where(Appointment.id == appt.id)
                 .options(
                     selectinload(Appointment.service),
-                    selectinload(Appointment.client),
+                    selectinload(Appointment.client).selectinload(Client.identities),
                     selectinload(Appointment.master),
                 )
             )
             r = await self.session.execute(stmt)
             appt_full = r.scalar_one()
 
-        notifier = NotificationService(self.bot)
-        await notifier.notify_master_new_booking(
-            master_telegram_id=master.telegram_id,
-            appointment=appt_full,
-        )
+        await self._notifier().notify_master_new_booking(appointment=appt_full)
 
         log.info("booking_created id=%s master=%s client=%s", appt.id, master.id, client.id)
         return appt
@@ -132,10 +142,9 @@ class BookingService:
         log.info("booking_cancelled id=%s reason=%s", appt.id, reason or "—")
 
         if appt_full:
-            notifier = NotificationService(self.bot)
+            notifier = self._notifier()
             if appt_full.master:
                 await notifier.notify_master_cancelled_booking(
-                    master_telegram_id=appt_full.master.telegram_id,
                     appointment=appt_full,
                     reason=reason,
                 )

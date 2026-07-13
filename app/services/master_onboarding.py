@@ -93,6 +93,59 @@ class MasterOnboardingService:
         log.info("master_registered id=%s slug=%s salon_id=%s mode=%s", m.id, m.slug, salon.id, org_mode)
         return m
 
+    async def register_master_vk(
+        self,
+        *,
+        vk_user_id: int,
+        name: str,
+        slug: str,
+        org_mode: str = SalonMode.SOLO.value,
+    ) -> Master:
+        if not is_valid_slug(slug):
+            raise ValueError("invalid_slug")
+        masters = MasterRepository(self.session)
+        if await masters.get_by_vk_user_id(vk_user_id):
+            raise ValueError("already_registered")
+        if await masters.slug_exists(slug):
+            raise ValueError("slug_taken")
+
+        srepo = SalonRepository(self.session)
+        salon = Salon(
+            mode=org_mode,
+            name=(name or "Мастер")[:255],
+            invite_token=None if org_mode == SalonMode.SOLO.value else generate_invite_token(),
+        )
+        await srepo.add(salon)
+
+        m = Master(
+            vk_user_id=vk_user_id,
+            name=name,
+            username=None,
+            slug=slug,
+            salon_id=salon.id,
+            is_salon_owner=True,
+            timezone=settings.default_master_timezone,
+        )
+        await masters.add(m)
+
+        sched = ScheduleRepository(self.session)
+        await sched.add_default_week(m.id)
+
+        self.session.add(
+            Service(
+                master_id=m.id,
+                name="Консультация",
+                duration_minutes=60,
+                price=Decimal("1000.00"),
+            )
+        )
+        await self.session.flush()
+
+        default_plan = PlanType.SOLO.value
+        await SubscriptionService(self.session).create_trial(m.id, default_plan)
+        log.info("master_vk_registered id=%s slug=%s", m.id, m.slug)
+        return m
+
     async def register_invited_master(
         self,
         *,
@@ -168,8 +221,9 @@ class MasterOnboardingService:
     async def create_master_from_onboarding(
         self,
         *,
-        telegram_id: int,
-        username: str | None,
+        telegram_id: int | None = None,
+        vk_user_id: int | None = None,
+        username: str | None = None,
         display_name: str,
         work_type: str,
         city: str,
@@ -183,31 +237,38 @@ class MasterOnboardingService:
         Creates: Salon + Master + default schedule + services + trial subscription.
         Services must be non-empty. Напоминания клиентам всегда включены.
         """
+        if not telegram_id and not vk_user_id:
+            raise ValueError("no_channel_id")
         if not services:
             raise ValueError("no_services")
         org_mode = SalonMode.SOLO.value if work_type == "solo" else SalonMode.MULTI.value
         plan = PlanType.SOLO.value if work_type == "solo" else PlanType.SMALL_SALON.value
 
         masters = MasterRepository(self.session)
-        if await masters.get_by_telegram_id(telegram_id):
+        if telegram_id and await masters.get_by_telegram_id(telegram_id):
+            raise ValueError("already_registered")
+        if vk_user_id and await masters.get_by_vk_user_id(vk_user_id):
             raise ValueError("already_registered")
 
-        slug = await self.generate_unique_slug(display_name, telegram_id)
+        slug_seed = telegram_id or vk_user_id or 0
+        slug = await self.generate_unique_slug(display_name, slug_seed)
 
         salon_label = (studio_name or display_name or "Салон")[:255]
+        is_online = (address or "").strip().lower() == "онлайн"
         srepo = SalonRepository(self.session)
         salon = Salon(
             mode=org_mode,
             name=salon_label,
             city=(city or "")[:128] or None,
             address=(address or "")[:255] or None,
-            is_online=False,
+            is_online=is_online,
             invite_token=generate_invite_token() if org_mode == SalonMode.MULTI.value else None,
         )
         await srepo.add(salon)
 
         m = Master(
             telegram_id=telegram_id,
+            vk_user_id=vk_user_id,
             name=(display_name or "Мастер")[:255],
             username=username,
             slug=slug,

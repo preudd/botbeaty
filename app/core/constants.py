@@ -28,3 +28,8 @@ class PlanType(StrEnum):
     SOLO = "solo"
     SMALL_SALON = "small_salon"
     BIG_SALON = "big_salon"
+
+
+class Channel(StrEnum):
+    TELEGRAM = "telegram"
+    VK = "vk"

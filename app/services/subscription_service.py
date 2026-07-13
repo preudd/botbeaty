@@ -71,20 +71,20 @@ class SubscriptionService:
         log.info("subscription_extended master_id=%s until=%s", master_id, sub.expires_at)
         return sub
 
-    async def mark_expired_batch(self) -> list[int]:
-        """Помечает просроченные подписки; возTelegram ID мастеров, у которых статус изменился."""
+    async def mark_expired_batch(self) -> list:
+        """Помечает просроченные подписки; возвращает мастеров, у которых статус изменился."""
         repo = SubscriptionRepository(self.session)
         mids = await repo.mark_expired_past_master_ids(utc_now())
         if not mids:
             return []
         mrepo = MasterRepository(self.session)
-        telegram_ids: list[int] = []
+        masters = []
         for mid in mids:
             m = await mrepo.get_by_id(mid)
             if m:
-                telegram_ids.append(m.telegram_id)
+                masters.append(m)
         log.info("subscriptions_marked_expired masters=%s", mids)
-        return telegram_ids
+        return masters
 
     async def list_expiring_for_warning(self) -> list[Subscription]:
         repo = SubscriptionRepository(self.session)

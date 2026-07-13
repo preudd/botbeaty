@@ -6,8 +6,10 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.core.config import settings
-from app.utils.timeutils import to_utc
+from app.core.constants import Channel
 from app.models import Appointment
+from app.services.messenger import MessengerHub, client_booking_channel, client_external_id
+from app.utils.timeutils import to_utc
 
 log = logging.getLogger(__name__)
 
@@ -23,10 +25,10 @@ _RU_WEEKDAY = {
 
 
 class NotificationService:
-    def __init__(self, bot: Bot) -> None:
-        self._bot = bot
+    def __init__(self, bot: Bot | None = None, *, vk_api=None) -> None:
+        self._hub = MessengerHub(tg_bot=bot, vk_api=vk_api)
 
-    def _reminder_kb(self, appointment_id: int) -> InlineKeyboardMarkup:
+    def _reminder_kb_tg(self, appointment_id: int) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -42,6 +44,11 @@ class NotificationService:
             ]
         )
 
+    def _reminder_kb_vk(self, appointment_id: int) -> str:
+        from app.vk.keyboards.inline import reminder_response_kb
+
+        return reminder_response_kb(appointment_id)
+
     def _format_dt(self, appt: Appointment, master_tz: str) -> str:
         tz = ZoneInfo(master_tz)
         local = appt.start_time.astimezone(tz)
@@ -50,20 +57,18 @@ class NotificationService:
     async def notify_master_new_booking(
         self,
         *,
-        master_telegram_id: int,
         appointment: Appointment,
+        master_telegram_id: int | None = None,
     ) -> None:
-        tz = (
-            appointment.master.timezone
-            if appointment.master
-            else settings.default_master_timezone
-        )
+        if not appointment.master:
+            return
+        tz = appointment.master.timezone or settings.default_master_timezone
         when = self._format_dt(appointment, tz)
         client = appointment.client
-        cname = client.name or "Клиент"
-        cphone = getattr(client, "phone", None) or "—"
-        cusername = getattr(client, "username", None)
-        svc = appointment.service.name
+        cname = client.name or "Клиент" if client else "Клиент"
+        cphone = getattr(client, "phone", None) or "—" if client else "—"
+        cusername = getattr(client, "username", None) if client else None
+        svc = appointment.service.name if appointment.service else "Услуга"
         contact_line = f"📞 {cphone}"
         if cusername:
             contact_line += f"  ·  @{cusername}"
@@ -77,10 +82,7 @@ class NotificationService:
             f"{contact_line}"
             f"{note_block}"
         )
-        try:
-            await self._bot.send_message(master_telegram_id, text)
-        except Exception:
-            log.exception("notify_master_new_booking failed master=%s", master_telegram_id)
+        await self._hub.send_to_master(appointment.master, text)
 
     async def notify_client_reminder(
         self,
@@ -96,10 +98,7 @@ class NotificationService:
             "Напоминаем о вашей записи: "
             f"{service_name} у {master_name} в {when}"
         )
-        try:
-            await self._bot.send_message(client_telegram_id, text)
-        except Exception:
-            log.exception("notify_client_reminder failed client=%s", client_telegram_id)
+        await self._hub.send_text(Channel.TELEGRAM, client_telegram_id, text)
 
     async def notify_client_reminder_interactive(
         self,
@@ -111,9 +110,7 @@ class NotificationService:
             return
         tz = appointment.master.timezone or settings.default_master_timezone
         local = appointment.start_time.astimezone(ZoneInfo(tz))
-        day = local.strftime("%d %B %Y")
         weekday = _RU_WEEKDAY.get(local.weekday(), "")
-        hhmm = local.strftime("%H:%M")
 
         if kind == "24h":
             header = "🔔 Добрый день!\nНапоминаем о записи на завтра."
@@ -122,7 +119,6 @@ class NotificationService:
         else:
             header = "🔔 Добрый день!\nНапоминаем о записи."
 
-        # Короткий адрес/локация: берём первую непустую строку из приветствия, если есть.
         addr = ""
         custom = (appointment.master.client_welcome_text or "").strip()
         if custom:
@@ -132,21 +128,24 @@ class NotificationService:
 
         text = (
             f"{header}\n"
-            f"Ждем вас {local.strftime('%d.%m.%Y')}, {weekday}, {hhmm}{addr}\n\n"
+            f"Ждем вас {local.strftime('%d.%m.%Y')}, {weekday}, {local.strftime('%H:%M')}{addr}\n\n"
             "Всё в силе?"
         )
-        try:
-            await self._bot.send_message(
-                appointment.client.telegram_id,
-                text,
-                reply_markup=self._reminder_kb(appointment.id),
-            )
-        except Exception:
-            log.exception(
-                "notify_client_reminder_interactive failed appt=%s client=%s",
-                appointment.id,
-                appointment.client.telegram_id,
-            )
+
+        ch = client_booking_channel(appointment.client, appointment.source_channel)
+        if ch is None:
+            return
+        ext = client_external_id(appointment.client, ch)
+        if ext is None:
+            return
+
+        kb = None
+        if ch == Channel.TELEGRAM:
+            kb = self._reminder_kb_tg(appointment.id)
+        elif ch == Channel.VK:
+            kb = self._reminder_kb_vk(appointment.id)
+
+        await self._hub.send_text(ch, ext, text, keyboard=kb)
 
     async def notify_master_client_response(
         self,
@@ -167,7 +166,18 @@ class NotificationService:
         dur_human = f"{h} ч, {m} м." if h else f"{m} м."
         price = getattr(appointment.service, "price", None)
         price_txt = f"{price}₽" if price is not None else "—"
-        contact = f"@{client_username}" if client_username else f"id{appointment.client.telegram_id}"
+
+        ch = client_booking_channel(appointment.client, appointment.source_channel)
+        tg_ext = client_external_id(appointment.client, Channel.TELEGRAM)
+        vk_ext = client_external_id(appointment.client, Channel.VK)
+        if client_username:
+            contact = f"@{client_username}"
+        elif ch == Channel.VK and vk_ext:
+            contact = f"vk{vk_ext}"
+        elif tg_ext:
+            contact = f"id{tg_ext}"
+        else:
+            contact = "—"
         cphone = getattr(appointment.client, "phone", None)
         if cphone:
             contact = f"{contact}, {cphone}"
@@ -189,27 +199,18 @@ class NotificationService:
             f"💵 Стоимость: {price_txt}\n\n"
             f"{tail}"
         )
-        try:
-            await self._bot.send_message(appointment.master.telegram_id, text)
-        except Exception:
-            log.exception(
-                "notify_master_client_response failed appt=%s master=%s",
-                appointment.id,
-                appointment.master.telegram_id,
-            )
+        await self._hub.send_to_master(appointment.master, text)
 
     async def notify_master_cancelled_booking(
         self,
         *,
-        master_telegram_id: int,
         appointment: Appointment,
+        master_telegram_id: int | None = None,
         reason: str | None = None,
     ) -> None:
-        tz = (
-            appointment.master.timezone
-            if appointment.master
-            else settings.default_master_timezone
-        )
+        if not appointment.master:
+            return
+        tz = appointment.master.timezone or settings.default_master_timezone
         local = appointment.start_time.astimezone(ZoneInfo(tz))
         when_date = local.strftime("%d.%m.%Y")
         when_time = local.strftime("%H:%M")
@@ -237,10 +238,7 @@ class NotificationService:
         )
         if reason:
             text += f"\n\n💬 Причина: {reason}"
-        try:
-            await self._bot.send_message(master_telegram_id, text)
-        except Exception:
-            log.exception("notify_master_cancelled_booking failed master=%s", master_telegram_id)
+        await self._hub.send_to_master(appointment.master, text)
 
     async def notify_client_cancelled_booking(
         self,
@@ -266,50 +264,37 @@ class NotificationService:
         if reason:
             text += f"\n\n💬 Комментарий мастера: {reason}"
         text += "\n\nЕсли хотите записаться снова — откройте ссылку мастера."
-        try:
-            await self._bot.send_message(appointment.client.telegram_id, text)
-        except Exception:
-            log.exception(
-                "notify_client_cancelled_booking failed appt=%s client=%s",
-                appointment.id,
-                appointment.client.telegram_id,
-            )
+        await self._hub.send_to_client(
+            appointment.client,
+            text,
+            preferred_channel=client_booking_channel(appointment.client, appointment.source_channel),
+        )
 
-    async def notify_master_daily_digest(self, master_telegram_id: int, count: int) -> None:
+    async def notify_master_daily_digest(self, master, count: int) -> None:
         text = f"Сегодня у вас {count} записей"
-        try:
-            await self._bot.send_message(master_telegram_id, text)
-        except Exception:
-            log.exception("notify_master_daily_digest failed master=%s", master_telegram_id)
+        await self._hub.send_to_master(master, text)
 
-    async def notify_subscription_warning(self, master_telegram_id: int, expires_at: dt.datetime) -> None:
+    async def notify_subscription_warning(self, master, expires_at: dt.datetime) -> None:
         when = to_utc(expires_at).astimezone(ZoneInfo(settings.timezone)).strftime("%d.%m.%Y")
         text = f"Подписка заканчивается {when}. Нажмите «Подписка» → «Продлить»."
-        try:
-            await self._bot.send_message(master_telegram_id, text)
-        except Exception:
-            log.exception("notify_subscription_warning failed master=%s", master_telegram_id)
+        await self._hub.send_to_master(master, text)
 
-    async def notify_subscription_expired(self, master_telegram_id: int) -> None:
+    async def notify_subscription_expired(self, master) -> None:
         text = (
             "⚠️ Срок подписки истёк.\n"
             "Новые записи для клиентов по вашей ссылке закрыты, пока вы не продлите доступ.\n\n"
             "Откройте меню → «Подписка» → «Продлить»."
         )
-        try:
-            await self._bot.send_message(master_telegram_id, text)
-        except Exception:
-            log.exception("notify_subscription_expired failed master=%s", master_telegram_id)
+        await self._hub.send_to_master(master, text)
 
     async def notify_master_subscription_paid(
         self,
         *,
-        master_telegram_id: int,
+        master,
         plan_title: str,
         expires_at: dt.datetime,
         amount_rub: str,
     ) -> None:
-        """После успешной оплаты YooKassa (webhook payment.succeeded)."""
         when = to_utc(expires_at).astimezone(ZoneInfo(settings.timezone)).strftime("%d.%m.%Y %H:%M")
         text = (
             "✅ Оплата прошла успешно, подписка продлена.\n"
@@ -317,7 +302,4 @@ class NotificationService:
             f"Действует до: {when}\n"
             f"Сумма: {amount_rub} ₽"
         )
-        try:
-            await self._bot.send_message(master_telegram_id, text)
-        except Exception:
-            log.exception("notify_master_subscription_paid failed master=%s", master_telegram_id)
+        await self._hub.send_to_master(master, text)

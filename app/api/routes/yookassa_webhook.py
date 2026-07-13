@@ -8,6 +8,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from yookassa import Payment as YkPayment
 
 from app.core.config import settings
+from app.repositories.master_repo import MasterRepository
 from app.db.session import async_session_factory
 from app.services.notification_service import NotificationService
 from app.services.payment_processor import process_yookassa_payment_succeeded
@@ -141,12 +142,16 @@ async def yookassa_webhook(
             raise
 
     if applied:
-        notifier = NotificationService(request.app.state.bot)
-        await notifier.notify_master_subscription_paid(
-            master_telegram_id=applied.master_telegram_id,
-            plan_title=applied.plan_title,
-            expires_at=applied.expires_at_utc,
-            amount_rub=format_money_rub(applied.amount_rub),
-        )
+        async with async_session_factory() as session:
+            master = await MasterRepository(session).get_by_id(applied.master_id)
+        if master:
+            vk_api = getattr(request.app.state, "vk_api", None)
+            notifier = NotificationService(request.app.state.bot, vk_api=vk_api)
+            await notifier.notify_master_subscription_paid(
+                master=master,
+                plan_title=applied.plan_title,
+                expires_at=applied.expires_at_utc,
+                amount_rub=format_money_rub(applied.amount_rub),
+            )
 
     return {"status": "ok"}

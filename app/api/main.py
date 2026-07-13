@@ -7,6 +7,7 @@ from redis.asyncio import Redis
 
 from app.api.routes.health import router as health_router
 from app.api.routes.telegram_webhook import create_telegram_router
+from app.api.routes.vk_webhook import router as vk_webhook_router
 from app.api.routes.yookassa_webhook import router as yookassa_router
 from app.bot.factory import create_bot, create_dispatcher
 from app.core.config import settings
@@ -18,6 +19,7 @@ from app.db.bootstrap import (
 )
 from app.db.session import engine
 from app.scheduler_setup import setup_scheduler
+from app.vk.factory import create_vk_bot
 
 log = logging.getLogger(__name__)
 
@@ -46,20 +48,40 @@ async def lifespan(app: FastAPI):
     bot = create_bot()
     dp = create_dispatcher(redis)
 
+    vk_bot, vk_api, vk_fsm = create_vk_bot(redis)
+
     app.state.bot = bot
     app.state.dp = dp
     app.state.redis = redis
+    app.state.vk_bot = vk_bot
+    app.state.vk_api = vk_api
+    app.state.vk_fsm = vk_fsm
 
-    scheduler = setup_scheduler(bot, redis)
+    scheduler = setup_scheduler(bot, redis, vk_api=vk_api)
     scheduler.start()
     app.state.scheduler = scheduler
 
     poll_task: asyncio.Task | None = None
+    vk_poll_task: asyncio.Task | None = None
+
     if settings.use_polling:
-        await bot.delete_webhook(drop_pending_updates=False)
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+        except Exception:
+            log.warning(
+                "delete_webhook_failed — polling всё равно запускается "
+                "(проверьте VPN / доступ к api.telegram.org)",
+                exc_info=True,
+            )
         poll_task = asyncio.create_task(dp.start_polling(bot))
         log.info("polling_started")
-    else:
+
+    if vk_bot is not None and settings.vk_use_longpoll:
+        # vkbottle маршрутизирует события через LoopWrapper — нужен текущий loop uvicorn.
+        vk_bot.loop_wrapper.loop = asyncio.get_running_loop()
+        vk_poll_task = asyncio.create_task(vk_bot.run_polling())
+        log.info("vk_longpoll_started group_id=%s", settings.vk_group_id)
+    elif not settings.use_polling:
         wh = f"{settings.webhook_base_url.rstrip('/')}{settings.webhook_path}"
         await bot.set_webhook(
             url=wh,
@@ -75,6 +97,12 @@ async def lifespan(app: FastAPI):
             poll_task.cancel()
             try:
                 await poll_task
+            except asyncio.CancelledError:
+                pass
+        if vk_poll_task:
+            vk_poll_task.cancel()
+            try:
+                await vk_poll_task
             except asyncio.CancelledError:
                 pass
         scheduler.shutdown(wait=False)
@@ -93,6 +121,8 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(create_telegram_router(settings.webhook_path))
     app.include_router(yookassa_router)
+    if settings.vk_enabled:
+        app.include_router(vk_webhook_router)
 
     return app
 

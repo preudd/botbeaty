@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import logging
-from decimal import Decimal
 from typing import Any
 
 from zoneinfo import ZoneInfo
@@ -26,7 +24,15 @@ from app.bot.keyboards.onboarding import REPLY_REMOVE, phone_request_kb
 from app.bot.states.booking import BookingStates
 from app.utils.callback import parse_int
 from app.core.config import settings
-from app.core.legal_copy import MSG_NEED_PDN_CONSENT, consent_gate_text, meta_footer_block
+from app.core.constants import Channel
+from app.services.booking_flow import (
+    build_booking_confirm_text as _booking_confirm_text,
+    build_booking_success_text,
+    build_client_intro_text,
+    build_client_services_text,
+    format_price_rub as _format_price_rub,
+    truncate_text as _truncate,
+)
 from app.models import Master, Salon, Service
 from app.repositories.master_repo import MasterRepository
 from app.repositories.salon_repo import SalonRepository
@@ -34,7 +40,7 @@ from app.repositories.service_repo import ServiceRepository
 from app.services.booking_service import BookingService
 from app.services.client_privacy import client_has_pdn_consent, load_client, record_pdn_consent
 from app.services.slot_service import SlotService
-from app.services.subscription_service import SubscriptionService
+from app.core.legal_copy import MSG_NEED_PDN_CONSENT, consent_gate_text
 
 log = logging.getLogger(__name__)
 
@@ -64,193 +70,11 @@ _TEXT_MAX = 4096
 _BOOKING_NOTE_MAX = 500
 
 
-def _format_price_rub(amount: Decimal) -> str:
-    q = amount.quantize(Decimal("0.01"))
-    if q == q.to_integral_value():
-        return str(int(q))
-    return str(q)
-
-
-def build_client_intro_text(master: Master) -> str:
-    """Приветствие без списка услуг (шаг 1)."""
-    custom = (master.client_welcome_text or "").strip()
-    if custom:
-        return custom
-    rows = [
-        "Здравствуйте!",
-        "",
-        f"Вы записываетесь к мастеру: {master.name}",
-    ]
-    if master.username:
-        rows.append(f"Контакт в Telegram: @{master.username}")
-    rows.extend(
-        [
-            "",
-            "Когда будете готовы — нажмите кнопку ниже, чтобы перейти к выбору услуги.",
-        ]
-    )
-    return "\n".join(rows)
-
-
-def build_client_services_text(services: list[Service]) -> str:
-    """Список услуг (шаг 2)."""
-    rows = ["Доступные услуги:", ""]
-    for s in services:
-        price = _format_price_rub(s.price)
-        rows.append(f"• {s.name} — {s.duration_minutes} мин, {price} ₽")
-    rows.extend(
-        [
-            "",
-            "Ниже выберите услугу кнопкой.",
-        ]
-    )
-    return "\n".join(rows)
-
-
-def _truncate(s: str, max_len: int) -> str:
-    if len(s) <= max_len:
-        return s
-    return s[: max_len - 1] + "…"
-
-
-def _booking_confirm_text(
-    *,
-    master: Master,
-    service: Service,
-    local: dt.datetime,
-    client_name: str,
-    client_phone: str,
-    client_note: str | None = None,
-) -> str:
-    price = _format_price_rub(service.price)
-    note_block = ""
-    if client_note:
-        preview = client_note if len(client_note) <= 400 else client_note[:397] + "…"
-        note_block = f"\n• Комментарий мастеру: {preview}\n"
-    return (
-        "Проверьте запись:\n"
-        f"• Ваше имя: {client_name}\n"
-        f"• Телефон: {client_phone}\n"
-        f"• Услуга: {service.name} ({service.duration_minutes} мин, {price} ₽)\n"
-        f"• Дата и время: {local.strftime('%d.%m %H:%M')}\n"
-        f"• Мастер: {master.name}"
-        f"{note_block}\n\n"
-        "Подтверждаете?\n\n"
-        "Если свободное время изменилось — нажмите «Обновить слоты»."
-    )
-
-
-_WEEKDAYS_RU = (
-    "понедельник",
-    "вторник",
-    "среда",
-    "четверг",
-    "пятница",
-    "суббота",
-    "воскресенье",
-)
-
-
 async def _safe_delete(msg: Message) -> None:
     try:
         await msg.delete()
     except Exception:
         pass
-
-
-def build_booking_success_text(
-    *,
-    master: Master,
-    service: Service,
-    local_start: dt.datetime,
-    salon: Salon | None,
-    client_name: str | None = None,
-    client_phone: str | None = None,
-    client_note: str | None = None,
-) -> str:
-    """Сообщение клиенту после успешной записи."""
-    price = _format_price_rub(service.price)
-    wd = _WEEKDAYS_RU[local_start.weekday()]
-    cn = client_name or "—"
-    cp = client_phone or "—"
-    lines: list[str] = [
-        "✅ Запись создана",
-        "",
-        "Ваши данные в записи",
-        f"• Имя: {cn}",
-        f"• Телефон: {cp}",
-        "",
-        "Что записано",
-        f"• Услуга: {service.name}",
-        f"• Длительность: {service.duration_minutes} мин",
-        f"• Стоимость: {price} ₽",
-        "",
-        "Когда и где",
-        f"• Дата и время: {wd}, {local_start.strftime('%d.%m.%Y в %H:%M')}",
-        f"• Мастер: {master.name}",
-    ]
-    if master.username:
-        lines.append(f"• Telegram мастера: @{master.username}")
-
-    if salon:
-        if salon.name and salon.name.strip() and salon.name != master.name:
-            lines.append(f"• Студия / салон: {salon.name}")
-        parts: list[str] = []
-        if salon.city:
-            parts.append(salon.city.strip())
-        if salon.address:
-            parts.append(salon.address.strip())
-        if parts:
-            lines.append(f"• Адрес: {', '.join(parts)}")
-        if getattr(salon, "is_online", False):
-            lines.append("• Формат: онлайн")
-
-    contacts: list[str] = []
-    show_meta_footer = bool(master.instagram or master.whatsapp)
-    if master.phone:
-        contacts.append(f"Телефон: {master.phone}")
-    if master.instagram:
-        contacts.append(f"Instagram: {master.instagram}")
-    if master.vk:
-        contacts.append(f"VK: {master.vk}")
-    if master.whatsapp:
-        contacts.append(f"WhatsApp: {master.whatsapp}")
-    raw_cj = master.contacts_json
-    if raw_cj:
-        try:
-            extra = json.loads(raw_cj)
-            if isinstance(extra, dict):
-                if extra.get("max"):
-                    contacts.append(f"MAX: {extra['max']}")
-                tg = extra.get("telegram")
-                if tg and (not master.username):
-                    contacts.append(f"Контакт: {tg}")
-                if extra.get("instagram") or extra.get("whatsapp"):
-                    show_meta_footer = True
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    if client_note:
-        lines.extend(["", "Комментарий для мастера", client_note[:_BOOKING_NOTE_MAX]])
-
-    if contacts:
-        lines.extend(["", "Связаться с мастером"])
-        lines.extend(f"• {c}" for c in contacts)
-
-    if show_meta_footer:
-        lines.append(meta_footer_block())
-
-    lines.extend(
-        [
-            "",
-            "Мы напомним о визите в Telegram за день и за два часа до приёма.",
-            "Если планы изменятся — предупредите мастера заранее.",
-            "",
-            "💡 Совет: ссылка на запись к этому мастеру есть под этим сообщением — "
-            "так проще прийти повторно.",
-        ]
-    )
-    return "\n".join(lines)
 
 
 async def _send_client_booking_intro(
@@ -357,43 +181,76 @@ async def start_booking_flow(
             await state.set_state(BookingStates.client_consent)
             await message.answer(
                 consent_gate_text(),
-                reply_markup=client_pdn_consent_kb(),
+                reply_markup=client_pdn_consent_kb(local_dev=settings.local_dev),
             )
             return
 
     await _send_client_booking_intro(message.bot, message.chat.id, session, state, master)
 
 
-@router.callback_query(BookingStates.client_consent, F.data == "bk:consent_yes")
+@router.callback_query(F.data == "bk:consent_yes")
 async def client_pdn_consent_accept(
     q: CallbackQuery,
     session: AsyncSession,
     state: FSMContext,
 ) -> None:
-    await record_pdn_consent(session, q.from_user.id, username=q.from_user.username)
+    if q.message is None:
+        await q.answer("Сообщение недоступно.", show_alert=True)
+        return
+
+    cur = await state.get_state()
     data = await state.get_data()
     master_id = data.get("master_id")
-    if not master_id:
-        await q.answer("Сессия устарела", show_alert=True)
+    consent_state = BookingStates.client_consent.state
+
+    if cur != consent_state:
+        cl = await load_client(session, q.from_user.id)
+        if master_id and client_has_pdn_consent(cl):
+            await q.answer()
+            mrepo = MasterRepository(session)
+            master = await mrepo.get_by_id(int(master_id))
+            if master:
+                sub_svc = SubscriptionService(session)
+                sub = await sub_svc.get_effective(int(master_id))
+                if sub_svc.allows_booking(sub):
+                    await _send_client_booking_intro(
+                        q.bot, q.message.chat.id, session, state, master
+                    )
+            return
+        await q.answer(
+            "Начните запись с актуальной ссылки мастера.",
+            show_alert=True,
+        )
         return
+
+    if not master_id:
+        await q.answer("Сессия устарела. Откройте ссылку мастера снова.", show_alert=True)
+        return
+
     mrepo = MasterRepository(session)
     master = await mrepo.get_by_id(int(master_id))
     if not master:
         await state.clear()
-        await q.answer("Ошибка", show_alert=True)
+        await q.answer("Мастер недоступен.", show_alert=True)
         return
-    sub = await SubscriptionService(session).get_effective(int(master_id))
-    if not SubscriptionService(session).allows_booking(sub):
+
+    sub_svc = SubscriptionService(session)
+    sub = await sub_svc.get_effective(int(master_id))
+    if not sub_svc.allows_booking(sub):
         await state.clear()
-        await q.answer("Запись закрыта", show_alert=True)
+        await q.answer("Запись закрыта.", show_alert=True)
         return
+
+    await q.answer()
+
+    await record_pdn_consent(session, q.from_user.id, username=q.from_user.username)
+    await session.commit()
 
     chat_id = q.message.chat.id
     try:
         await q.message.delete()
     except Exception:
         pass
-    await q.answer()
 
     await _send_client_booking_intro(q.bot, chat_id, session, state, master)
 
@@ -813,6 +670,7 @@ async def client_confirm_yes(
         service=service,
         start_utc=start_utc,
         client_note=client_note,
+        source_channel=Channel.TELEGRAM,
     )
     if not appt:
         await q.message.edit_text(

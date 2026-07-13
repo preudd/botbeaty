@@ -20,6 +20,7 @@ def master_registration_mode_kb() -> InlineKeyboardMarkup:
 def master_settings_root_kb(*, show_salon_team: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="Ссылка для записи клиентов", callback_data="mst:link"))
+    kb.row(InlineKeyboardButton(text="Привязать ВКонтакте", callback_data="mst:link_vk"))
     kb.row(InlineKeyboardButton(text="Загрузить логотип", callback_data="mst:logo"))
     kb.row(InlineKeyboardButton(text="Приветствие для клиентов", callback_data="mst:welcome"))
     kb.row(InlineKeyboardButton(text="Мои услуги", callback_data="mst:list"))
@@ -44,11 +45,22 @@ def client_goto_services_kb(*, show_policy_button: bool = True) -> InlineKeyboar
     return kb.as_markup()
 
 
-def client_pdn_consent_kb(*, policy_url: str | None = None) -> InlineKeyboardMarkup:
+def client_pdn_consent_kb(
+    *,
+    policy_url: str | None = None,
+    local_dev: bool = False,
+) -> InlineKeyboardMarkup:
     url = policy_url or PRIVACY_POLICY_URL
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="✅ Согласен", callback_data="bk:consent_yes"))
     kb.row(InlineKeyboardButton(text="📄 Политика", url=url))
+    if local_dev:
+        kb.row(
+            InlineKeyboardButton(
+                text="🔄 Сбросить клиентские данные",
+                callback_data="client_reset:ask",
+            )
+        )
     return kb.as_markup()
 
 
@@ -136,6 +148,30 @@ def confirm_keyboard() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="Нет", callback_data="c:n"),
     )
     kb.row(InlineKeyboardButton(text="Обновить слоты", callback_data="c:refresh"))
+    return kb.as_markup()
+
+
+def subscription_pay_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="Оплатить подписку", callback_data="sub:pay"))
+    return kb.as_markup()
+
+
+def test_reset_confirm_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="✅ Да, сбросить всё", callback_data="test_reset:yes"),
+        InlineKeyboardButton(text="Отмена", callback_data="test_reset:no"),
+    )
+    return kb.as_markup()
+
+
+def client_reset_confirm_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="✅ Да, сбросить", callback_data="client_reset:yes"),
+        InlineKeyboardButton(text="Отмена", callback_data="client_reset:no"),
+    )
     return kb.as_markup()
 
 

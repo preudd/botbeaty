@@ -18,9 +18,9 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class YookassaPaymentApplied:
-    """Данные для уведомления мастера в Telegram после успешного платежа."""
+    """Данные для уведомления мастера после успешного платежа."""
 
-    master_telegram_id: int
+    master_id: int
     plan_title: str
     expires_at_utc: dt.datetime
     amount_rub: Decimal
@@ -88,7 +88,7 @@ async def process_yookassa_payment_succeeded(
 
     log.info("payment_applied payment_id=%s master_id=%s", yookassa_payment_id, master_id)
     return YookassaPaymentApplied(
-        master_telegram_id=master.telegram_id,
+        master_id=master.id,
         plan_title=plan.title,
         expires_at_utc=sub.expires_at,
         amount_rub=amount,

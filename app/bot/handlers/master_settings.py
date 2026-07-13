@@ -18,7 +18,8 @@ from app.bot.keyboards.inline import (
 )
 from app.bot.states.master_settings import MasterSettingsStates
 from app.core.config import settings
-from app.core.constants import SalonMode
+from app.core.constants import Channel, SalonMode
+from app.services.account_linking import create_link_code
 from app.models import Master, Service
 from app.repositories.appointment_repo import AppointmentRepository
 from app.repositories.master_repo import MasterRepository
@@ -103,6 +104,42 @@ async def cb_settings_booking_link(
         f"Отправьте клиентам эту ссылку — откроется запись к вам:\n\n{link}\n\n"
         f"Пробная подписка: {settings.trial_days} дней без оплаты. "
         "С тарифами после окончания подписки — меню мастера, кнопка «Подписка»."
+    )
+    kb = await _settings_kb(session, m)
+    try:
+        await q.message.edit_text(body, reply_markup=kb)
+    except Exception:
+        await q.message.answer(body, reply_markup=kb)
+    await q.answer()
+
+
+@router.callback_query(F.data == "mst:link_vk")
+async def cb_settings_link_vk(
+    q: CallbackQuery, session: AsyncSession, state: FSMContext, role: str, redis,
+) -> None:
+    await state.clear()
+    if role != "master":
+        await q.answer("Нет доступа", show_alert=True)
+        return
+    m = await _master(session, q.from_user.id)
+    if not m:
+        await q.answer("Нет доступа", show_alert=True)
+        return
+    if m.vk_user_id is not None:
+        await q.answer("ВКонтакте уже привязан.", show_alert=True)
+        return
+    if not settings.vk_enabled:
+        await q.answer("VK-бот не настроен на сервере.", show_alert=True)
+        return
+    code = await create_link_code(
+        redis,
+        master_id=m.id,
+        source_channel=Channel.TELEGRAM,
+        target_channel=Channel.VK,
+    )
+    body = (
+        f"Код привязки ВКонтакте (действует 10 минут):\n\n{code}\n\n"
+        "Во ВКонтакте отправьте боту: /link КОД"
     )
     kb = await _settings_kb(session, m)
     try:

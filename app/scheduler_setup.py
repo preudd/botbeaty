@@ -21,11 +21,11 @@ from app.utils.timeutils import local_day_bounds_utc, utc_now
 log = logging.getLogger(__name__)
 
 
-async def _reminder_tick(bot: Bot) -> None:
+async def _reminder_tick(bot: Bot, vk_api=None) -> None:
     async with async_session_factory() as session:
         now = utc_now()
         repo = AppointmentRepository(session)
-        notifier = NotificationService(bot)
+        notifier = NotificationService(bot, vk_api=vk_api)
 
         w24s = now + dt.timedelta(hours=24, minutes=-10)
         w24e = now + dt.timedelta(hours=24, minutes=10)
@@ -48,18 +48,18 @@ async def _reminder_tick(bot: Bot) -> None:
         await session.commit()
 
 
-async def _expire_subscriptions(bot: Bot) -> None:
+async def _expire_subscriptions(bot: Bot, vk_api=None) -> None:
     async with async_session_factory() as session:
-        telegram_ids = await SubscriptionService(session).mark_expired_batch()
+        masters = await SubscriptionService(session).mark_expired_batch()
         await session.commit()
-    if not telegram_ids:
+    if not masters:
         return
-    notifier = NotificationService(bot)
-    for tid in telegram_ids:
-        await notifier.notify_subscription_expired(tid)
+    notifier = NotificationService(bot, vk_api=vk_api)
+    for m in masters:
+        await notifier.notify_subscription_expired(m)
 
 
-async def _subscription_warn_tick(bot: Bot, redis: Redis) -> None:
+async def _subscription_warn_tick(bot: Bot, redis: Redis, vk_api=None) -> None:
     now = utc_now()
     win = dt.timedelta(minutes=30)
     target = now + dt.timedelta(days=settings.subscription_warning_days_before)
@@ -70,7 +70,7 @@ async def _subscription_warn_tick(bot: Bot, redis: Redis) -> None:
             target + win,
             [SubscriptionStatus.TRIAL.value, SubscriptionStatus.ACTIVE.value],
         )
-        notifier = NotificationService(bot)
+        notifier = NotificationService(bot, vk_api=vk_api)
         for sub in subs:
             if sub.master is None:
                 continue
@@ -80,20 +80,20 @@ async def _subscription_warn_tick(bot: Bot, redis: Redis) -> None:
             )
             if await redis.set(key, "1", nx=True, ex=86400 * 4):
                 await notifier.notify_subscription_warning(
-                    sub.master.telegram_id,
+                    sub.master,
                     sub.expires_at,
                 )
         await session.commit()
 
 
-async def _daily_master_digest(bot: Bot) -> None:
+async def _daily_master_digest(bot: Bot, vk_api=None) -> None:
     now = utc_now()
     async with async_session_factory() as session:
         sub_repo = SubscriptionRepository(session)
         mids = await sub_repo.list_master_ids_with_valid_subscription(now)
         mrepo = MasterRepository(session)
         ap_repo = AppointmentRepository(session)
-        notifier = NotificationService(bot)
+        notifier = NotificationService(bot, vk_api=vk_api)
         for mid in mids:
             m = await mrepo.get_by_id(mid)
             if not m:
@@ -102,30 +102,30 @@ async def _daily_master_digest(bot: Bot) -> None:
             local_today = now.astimezone(ZoneInfo(tz)).date()
             start_utc, end_utc = local_day_bounds_utc(local_today, tz)
             n = await ap_repo.count_booked_for_master_between(m.id, start_utc, end_utc)
-            await notifier.notify_master_daily_digest(m.telegram_id, n)
+            await notifier.notify_master_daily_digest(m, n)
         await session.commit()
 
 
-def setup_scheduler(bot: Bot, redis: Redis) -> AsyncIOScheduler:
+def setup_scheduler(bot: Bot, redis: Redis, vk_api=None) -> AsyncIOScheduler:
     sched = AsyncIOScheduler(timezone=settings.timezone)
     sched.add_job(
         _reminder_tick,
         IntervalTrigger(minutes=2),
-        args=[bot],
+        args=[bot, vk_api],
         id="reminders",
         replace_existing=True,
     )
     sched.add_job(
         _expire_subscriptions,
         IntervalTrigger(minutes=15),
-        args=[bot],
+        args=[bot, vk_api],
         id="expire_subscriptions",
         replace_existing=True,
     )
     sched.add_job(
         _subscription_warn_tick,
         IntervalTrigger(hours=1),
-        args=[bot, redis],
+        args=[bot, redis, vk_api],
         id="subscription_warn",
         replace_existing=True,
     )
@@ -136,7 +136,7 @@ def setup_scheduler(bot: Bot, redis: Redis) -> AsyncIOScheduler:
             minute=settings.master_daily_digest_minute,
             timezone=settings.timezone,
         ),
-        args=[bot],
+        args=[bot, vk_api],
         id="daily_digest",
         replace_existing=True,
     )

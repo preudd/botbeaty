@@ -1,6 +1,7 @@
 from aiogram import Dispatcher
 
 from app.bot.handlers import (
+    account_link,
     client_booking,
     common,
     master_onboarding_fsm,
@@ -14,6 +15,7 @@ from app.bot.handlers import (
 
 def register_handlers(dp: Dispatcher) -> None:
     dp.include_router(common.router)
+    dp.include_router(account_link.router)
     dp.include_router(master_onboarding_fsm.router)
     dp.include_router(master_settings.router)
     dp.include_router(master_wizard.router)

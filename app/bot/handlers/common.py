@@ -7,7 +7,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.handlers.client_booking import start_booking_flow
-from app.bot.keyboards.reply import MASTER_MAIN_MENU_TEXTS, master_main_kb
+from app.bot.keyboards.inline import client_reset_confirm_kb, test_reset_confirm_kb
+from app.bot.keyboards.reply import (
+    CLIENT_RESET_MENU_TEXT,
+    MASTER_MAIN_MENU_TEXTS,
+    TEST_RESET_MENU_TEXT,
+    master_main_kb,
+)
 from app.bot.states.master_reg import MasterJoinStates
 from app.bot.states.privacy import DeleteMeStates
 from app.core.config import settings
@@ -17,13 +23,51 @@ from app.repositories.master_repo import MasterRepository
 from app.repositories.salon_repo import SalonRepository
 from app.services.client_privacy import delete_client_and_related, load_client
 from app.services.db_wipe import wipe_all_business_data
+from app.services.master_menu import master_reply_kb
 from app.services.master_onboarding import MasterOnboardingService
 from app.services.subscription_service import SubscriptionService
+from app.services.test_reset import reset_telegram_user_for_testing
 from app.utils.slug import is_valid_slug
 
 log = logging.getLogger(__name__)
 
 router = Router(name="common")
+
+_CLIENT_RESET_ASK_TEXT = (
+    "👤 Сброс клиентских данных\n\n"
+    "Будут удалены согласие на обработку ПДн, имя, телефон и все ваши записи как клиента.\n"
+    "Профиль мастера (если есть) не затрагивается."
+)
+
+
+def _client_reset_done_text(*, deleted: bool, is_master: bool) -> str:
+    if is_master:
+        tail = (
+            "\n\nПрофиль мастера не затронут. "
+            "Откройте ссылку на запись снова или «Как видит клиент»."
+        )
+    else:
+        tail = "\n\nОткройте ссылку мастера на запись ещё раз."
+    if deleted:
+        return "Клиентские данные сброшены." + tail
+    return "Отдельного профиля клиента не было — экран согласия покажется при записи." + tail
+
+
+async def _ask_client_reset(message: Message) -> None:
+    await message.answer(_CLIENT_RESET_ASK_TEXT, reply_markup=client_reset_confirm_kb())
+
+
+async def _run_client_reset(
+    session: AsyncSession,
+    state: FSMContext,
+    telegram_id: int,
+) -> tuple[bool, bool]:
+    """Удаляет клиентский профиль. Возвращает (deleted, is_master)."""
+    is_master = await MasterRepository(session).get_by_telegram_id(telegram_id) is not None
+    await state.clear()
+    deleted = await delete_client_and_related(session, telegram_id)
+    await session.commit()
+    return deleted, is_master
 
 
 @router.message(Command("cancel"))
@@ -53,7 +97,9 @@ async def cmd_delete_me(message: Message, session: AsyncSession, state: FSMConte
     masters = MasterRepository(session)
     if await masters.get_by_telegram_id(message.from_user.id):
         await message.answer(
-            "Эта команда для клиентов записи. Вы зарегистрированы как мастер.\n"
+            "Эта команда для клиентов записи. Вы зарегистрированы как мастер.\n\n"
+            "Чтобы заново пройти сценарий клиента (экран согласия ПДн), отправьте "
+            "/client_reset — удалится только клиентский профиль, мастерский не затронут.\n\n"
             f"Вопросы по персональным данным — @{SUPPORT_TELEGRAM_USERNAME}.",
         )
         return
@@ -100,6 +146,80 @@ async def delete_me_confirmed(q: CallbackQuery, session: AsyncSession, state: FS
         text = "Данные не найдены (возможно, уже удалены)."
     await q.message.edit_text(text)
     await q.answer()
+
+
+@router.message(Command("client_reset"))
+async def cmd_client_reset(message: Message, session: AsyncSession, state: FSMContext) -> None:
+    """Сброс профиля клиента — снова экран согласия ПДн (LOCAL_DEV: с подтверждением)."""
+    if settings.local_dev:
+        await _ask_client_reset(message)
+        return
+    try:
+        deleted, is_master = await _run_client_reset(session, state, message.from_user.id)
+    except Exception:
+        log.exception("client_reset_failed user_id=%s", message.from_user.id)
+        await session.rollback()
+        await message.answer("Ошибка сброса. Попробуйте /client_reset ещё раз.")
+        return
+    await message.answer(_client_reset_done_text(deleted=deleted, is_master=is_master))
+
+
+@router.message(F.text == CLIENT_RESET_MENU_TEXT)
+async def menu_client_reset_entry(message: Message) -> None:
+    if not settings.local_dev:
+        await message.answer("Доступно только в режиме LOCAL_DEV.")
+        return
+    await _ask_client_reset(message)
+
+
+@router.callback_query(F.data == "client_reset:ask")
+async def cb_client_reset_ask(q: CallbackQuery) -> None:
+    if not settings.local_dev:
+        await q.answer("Недоступно", show_alert=True)
+        return
+    if q.message:
+        await q.message.answer(_CLIENT_RESET_ASK_TEXT, reply_markup=client_reset_confirm_kb())
+    await q.answer()
+
+
+@router.callback_query(F.data == "client_reset:no")
+async def cb_client_reset_cancel(q: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if q.message:
+        await q.message.edit_text("Сброс клиентских данных отменён.")
+    await q.answer()
+
+
+@router.callback_query(F.data == "client_reset:yes")
+async def cb_client_reset_confirm(
+    q: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    if not settings.local_dev:
+        await q.answer("Недоступно", show_alert=True)
+        return
+    data = await state.get_data()
+    master_id = data.get("master_id")
+    try:
+        deleted, is_master = await _run_client_reset(session, state, q.from_user.id)
+    except Exception:
+        log.exception("client_reset_failed user_id=%s", q.from_user.id)
+        await session.rollback()
+        await q.answer("Ошибка сброса.", show_alert=True)
+        return
+
+    text = _client_reset_done_text(deleted=deleted, is_master=is_master)
+    if q.message:
+        await q.message.edit_text(text)
+    await q.answer("Сброшено")
+
+    if master_id and q.message:
+        from app.bot.handlers.client_booking import start_booking_flow
+
+        master = await MasterRepository(session).get_by_id(int(master_id))
+        if master:
+            await start_booking_flow(q.message, session, state, master)
 
 
 @router.message(
@@ -153,11 +273,12 @@ async def cmd_start(
     if not slug:
         me = await masters.get_by_telegram_id(message.from_user.id)
         if me:
+            kb = await master_reply_kb(session, me)
             await message.answer(
                 "Меню мастера.\n"
                 "Без второго Telegram: кнопка «Как видит клиент» или команда /preview_client — "
                 "тот же сценарий, что по вашей ссылке.",
-                reply_markup=master_main_kb(),
+                reply_markup=kb,
             )
             return
         await message.answer("Мастер? → /master\nКлиент? → откройте ссылку мастера.")
@@ -263,7 +384,13 @@ async def join_slug_received(message: Message, session: AsyncSession, state: FSM
             return
         if str(e) == "already_registered":
             await state.clear()
-            await message.answer("Вы уже зарегистрированы.", reply_markup=master_main_kb())
+            existing = await MasterRepository(session).get_by_telegram_id(message.from_user.id)
+            kb = (
+                await master_reply_kb(session, existing)
+                if existing
+                else master_main_kb(local_dev=settings.local_dev)
+            )
+            await message.answer("Вы уже зарегистрированы.", reply_markup=kb)
             return
         if str(e) == "invalid_salon":
             await message.answer("Салон недоступен. Попросите новую ссылку.")
@@ -279,8 +406,61 @@ async def join_slug_received(message: Message, session: AsyncSession, state: FSM
     await message.answer(
         f"Вы в команде салона.\nВаша ссылка на запись: {link}\n\n"
         f"Проверить как клиент: «Как видит клиент» или /preview_client.",
-        reply_markup=master_main_kb(),
+        reply_markup=master_main_kb(local_dev=settings.local_dev),
     )
+
+
+@router.message(F.text == TEST_RESET_MENU_TEXT)
+@router.message(Command("test_reset"))
+async def cmd_test_reset_entry(message: Message, state: FSMContext) -> None:
+    if not settings.local_dev:
+        await message.answer("Доступно только в режиме LOCAL_DEV.")
+        return
+    await state.clear()
+    await message.answer(
+        "🔄 Сброс для теста\n\n"
+        "Будут удалены ваш профиль мастера (услуги, график, подписка, салон) "
+        "и профиль клиента (согласие ПДн, записи).\n\n"
+        "После сброса можно заново пройти /master как новый пользователь.",
+        reply_markup=test_reset_confirm_kb(),
+    )
+
+
+@router.callback_query(F.data == "test_reset:no")
+async def test_reset_cancel(q: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if q.message:
+        await q.message.edit_text("Сброс отменён.")
+    await q.answer()
+
+
+@router.callback_query(F.data == "test_reset:yes")
+async def test_reset_confirm(
+    q: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    if not settings.local_dev:
+        await q.answer("Недоступно", show_alert=True)
+        return
+    await state.clear()
+    try:
+        changed = await reset_telegram_user_for_testing(session, q.from_user.id)
+        await session.commit()
+    except Exception:
+        log.exception("test_reset_failed user_id=%s", q.from_user.id)
+        await session.rollback()
+        await q.answer("Ошибка сброса. Попробуйте ещё раз или /deletebd.", show_alert=True)
+        return
+    text = (
+        "Готово: данные сброшены. Регистрация с нуля: /master\n\n"
+        "Клиентский сценарий (согласие ПДн) — снова по ссылке на запись."
+        if changed
+        else "Данных не было. Начните с /master."
+    )
+    if q.message:
+        await q.message.edit_text(text)
+    await q.answer("Сброшено")
 
 
 @router.message(MasterJoinStates.waiting_slug)

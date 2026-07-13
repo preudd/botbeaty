@@ -23,6 +23,7 @@ from app.repositories.appointment_repo import AppointmentRepository
 from app.repositories.master_repo import MasterRepository
 from app.services.booking_service import BookingService
 from app.services.chat_proxy_service import ChatProxyService
+from app.services.master_menu import master_reply_kb
 from app.services.notification_service import NotificationService
 from app.services.subscription_service import SubscriptionService
 from app.services.subscription_plans import get_plan
@@ -297,11 +298,18 @@ async def master_chat_client(
     if not appt or not appt.client:
         await q.answer("Нет клиента", show_alert=True)
         return
-    await chat_proxy.bind(m.telegram_id, appt.client.telegram_id)
+    from app.services.messenger import client_external_id
+    from app.core.constants import Channel
+
+    client_tg = client_external_id(appt.client, Channel.TELEGRAM)
+    if client_tg is None or m.telegram_id is None:
+        await q.answer("Чат доступен только для клиентов Telegram", show_alert=True)
+        return
+    await chat_proxy.bind(m.telegram_id, client_tg)
     await q.message.answer("Пишите сообщения — уйдут клиенту. /cancel_chat — выход.")
     svc_name = appt.service.name if appt.service else "услуга"
     await q.bot.send_message(
-        appt.client.telegram_id,
+        client_tg,
         f"💬 Мастер {m.name} начал диалог с вами (по записи «{svc_name}»).\n\n"
         "Просто напишите ответ — мастер его получит.\n"
         "Чтобы завершить диалог — отправьте /cancel_chat",
@@ -593,7 +601,10 @@ async def master_subscription(message: Message, session: AsyncSession, role: str
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Продлить", callback_data="sub:pay")],
+            [InlineKeyboardButton(
+                text="Оплатить подписку" if not ok else "Продлить",
+                callback_data="sub:pay",
+            )],
         ]
     )
     exp = to_utc(sub.expires_at).astimezone(ZoneInfo(settings.timezone)).strftime("%d.%m.%Y %H:%M")
@@ -669,8 +680,10 @@ async def debug_pay_command(message: Message, session: AsyncSession, role: str) 
         await message.answer("Ошибка: подписка не обновилась.")
         return
     await NotificationService(message.bot).notify_master_subscription_paid(
-        master_telegram_id=m.telegram_id,
+        master=m,
         plan_title=plan.title,
         expires_at=new_sub.expires_at,
         amount_rub=format_money_rub(plan.price_rub),
     )
+    kb = await master_reply_kb(session, m)
+    await message.answer("Меню мастера восстановлено.", reply_markup=kb)

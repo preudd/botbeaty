@@ -19,14 +19,16 @@ class Master(Base):
     __tablename__ = "masters"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    telegram_id: Mapped[int] = mapped_column(BigInteger(), unique=True, index=True)
+    telegram_id: Mapped[int | None] = mapped_column(BigInteger(), unique=True, index=True, nullable=True)
+    vk_user_id: Mapped[int | None] = mapped_column(BigInteger(), unique=True, index=True, nullable=True)
     name: Mapped[str] = mapped_column(String(255))
     username: Mapped[str | None] = mapped_column(String(255), nullable=True)
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     salon_id: Mapped[int] = mapped_column(ForeignKey("salons.id", ondelete="RESTRICT"), index=True)
     is_salon_owner: Mapped[bool] = mapped_column(Boolean, default=False)
     timezone: Mapped[str] = mapped_column(String(64), default="Europe/Moscow")
-    logo_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    logo_telegram_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    logo_vk_attachment: Mapped[str | None] = mapped_column(String(512), nullable=True)
     reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     instagram: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -44,3 +46,12 @@ class Master(Base):
     schedules: Mapped[list["Schedule"]] = relationship(back_populates="master")
     appointments: Mapped[list["Appointment"]] = relationship(back_populates="master")
     subscriptions: Mapped[list["Subscription"]] = relationship(back_populates="master")
+
+    @property
+    def logo_file_id(self) -> str | None:
+        """Обратная совместимость с кодом Telegram."""
+        return self.logo_telegram_file_id
+
+    @logo_file_id.setter
+    def logo_file_id(self, value: str | None) -> None:
+        self.logo_telegram_file_id = value

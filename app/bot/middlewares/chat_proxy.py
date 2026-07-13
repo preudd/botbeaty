@@ -14,6 +14,7 @@ _PROXY_BYPASS_COMMANDS = frozenset(
         "/preview_client",
         "/deletebd",
         "/deletedb",
+        "/test_reset",
     }
 )
 

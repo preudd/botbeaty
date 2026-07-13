@@ -22,6 +22,7 @@ class Appointment(Base):
         server_default=AppointmentStatus.BOOKED.value,
         index=True,
     )
+    source_channel: Mapped[str | None] = mapped_column(String(16), nullable=True)
     reminded_at_24h: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     reminded_at_2h: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     client_response: Mapped[str | None] = mapped_column(String(16), nullable=True)

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Request
 from sqlalchemy import text
 
 from app.core.config import settings
@@ -8,10 +8,13 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/health")
-async def health() -> dict[str, str | bool]:
+async def health(request: Request) -> dict[str, str | bool]:
+    vk_api = getattr(request.app.state, "vk_api", None)
     return {
         "status": "ok",
         "webhook_secret_configured": bool((settings.webhook_secret or "").strip()),
+        "vk_enabled": settings.vk_enabled,
+        "vk_configured": vk_api is not None,
     }
 
 

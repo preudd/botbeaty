@@ -12,4 +12,4 @@ pydantic-settings==2.7.0
 yookassa==3.5.0
 python-multipart==0.0.20
 timezonefinder==6.5.7
-geopy==2.4.1
+vkbottle==4.4.2

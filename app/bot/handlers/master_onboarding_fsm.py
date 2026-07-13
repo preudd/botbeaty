@@ -39,8 +39,10 @@ from app.bot.keyboards.onboarding import (
     svc_templates_kb,
 )
 from app.bot.keyboards.reply import master_main_kb
-from app.bot.states.master_onboarding import MasterOnboarding
 from app.core.config import settings
+from app.repositories.master_repo import MasterRepository
+from app.services.master_menu import master_reply_kb
+from app.bot.states.master_onboarding import MasterOnboarding
 from app.core.legal_copy import meta_footer_block
 from app.services.master_onboarding import MasterOnboardingService
 from app.services.timezone_service import guess_timezone_by_city
@@ -210,7 +212,12 @@ async def cmd_master_start(
 ) -> None:
     if role == "master":
         await state.clear()
-        await message.answer("Меню мастера", reply_markup=master_main_kb())
+        master = await MasterRepository(session).get_by_telegram_id(message.from_user.id)
+        if master:
+            kb = await master_reply_kb(session, master)
+        else:
+            kb = master_main_kb(local_dev=settings.local_dev)
+        await message.answer("Меню мастера", reply_markup=kb)
         return
 
     invite = (settings.master_invite_code or "").strip()
@@ -685,7 +692,7 @@ async def finish_onboarding(
     except ValueError as e:
         err = str(e)
         if err == "already_registered":
-            await q.message.answer("Вы уже зарегистрированы.", reply_markup=master_main_kb())
+            await q.message.answer("Вы уже зарегистрированы.", reply_markup=master_main_kb(local_dev=settings.local_dev))
         elif err == "no_services":
             await q.message.answer("Нужна хотя бы одна услуга. Вернитесь на шаг 5.")
         else:
@@ -727,7 +734,7 @@ async def finish_onboarding(
         "кнопка «Подписка».\n\n"
         "Ссылку для записи всегда можно найти в «Профиль и услуги» "
         "или в пункте «Настройки».",
-        reply_markup=master_main_kb(),
+        reply_markup=master_main_kb(local_dev=settings.local_dev),
     )
     await state.clear()
     await q.answer()

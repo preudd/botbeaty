@@ -85,6 +85,17 @@ class Settings(BaseSettings):
     yookassa_secret_key: str = Field(default="", validation_alias="YOOKASSA_SECRET_KEY")
     yookassa_return_url: str = Field(default="https://localhost/payment/return", validation_alias="YOOKASSA_RETURN_URL")
 
+    vk_group_token: str = Field(default="", validation_alias="VK_GROUP_TOKEN")
+    vk_group_id: int | None = Field(default=None, validation_alias="VK_GROUP_ID")
+    vk_secret: str = Field(default="", validation_alias="VK_SECRET")
+    vk_confirmation_token: str = Field(default="", validation_alias="VK_CONFIRMATION_TOKEN")
+    vk_use_longpoll: bool = Field(default=False, validation_alias="VK_USE_LONGPOLL")
+    vk_webhook_path: str = "/webhook/vk"
+
+    @property
+    def vk_enabled(self) -> bool:
+        return bool((self.vk_group_token or "").strip())
+
     postgres_user: str = Field(default="postgres", validation_alias="POSTGRES_USER")
     postgres_password: str = Field(default="postgres", validation_alias="POSTGRES_PASSWORD")
     postgres_db: str = Field(default="booking", validation_alias="POSTGRES_DB")

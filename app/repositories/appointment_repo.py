@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.constants import AppointmentStatus
-from app.models import Appointment
+from app.models import Appointment, Client
 
 
 class AppointmentRepository:
@@ -66,7 +66,7 @@ class AppointmentRepository:
         r = await self._session.execute(
             select(Appointment)
             .options(
-                selectinload(Appointment.client),
+                selectinload(Appointment.client).selectinload(Client.identities),
                 selectinload(Appointment.service),
                 selectinload(Appointment.master),
             )
